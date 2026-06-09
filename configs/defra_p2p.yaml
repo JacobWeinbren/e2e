@@ -1,0 +1,308 @@
+# ============================================================================
+# P2P MEANFLOW VARIANT (CHANGES #52): points-in -> POINTS-OUT. On top of
+# the pillar conditioning tower (config below), a per-point MeanFlow head
+# learns the vertical displacement dz = z - terrain, paired exactly via
+# the EA TIN, trained with the uploaded paper's objective (eqs. 10-14)
+# and sampled ONE-STEP at eval. All validation metrics and panels are
+# point-based in this mode; learned-theta stack OFF (subsumed).
+# ============================================================================
+# ============================================================================
+# PILLAR VARIANT (CHANGES #48): points-in -> terrain-out. Stage (1) of the
+# paper (fixed Gaussian-splat projection) is replaced by a LEARNED pillar
+# projection; conv encoder, ESIA, decoder, multiscale Charbonnier,
+# adaptive-lambda patch GAN are unchanged. The learned-theta stack is ON
+# (field + per-point head + column attention) per user order (#50); the
+# theta-extra route consumes the depth/radiometry RASTERS, which the
+# dataset still builds as ancillary data alongside the raw points.
+# ============================================================================
+# ----------------------------------------------------------------------------
+# End-to-end DEM generation + GF on UK DEFRA LiDAR.  All paths are examples.
+# ----------------------------------------------------------------------------
+paths:
+  raw_dir:    /root/uk_raw            # downloaded *.copc.laz
+  prep_root:  /root/uk_prep           # preprocess cache (depth/gt/pts per tile)
+  manifest:   /root/uk_prep/manifest.csv
+  split_json: /root/uk_prep/split.json
+  out_dir:    /root/runs/e2e_dem_gf_p2p   # P2P MeanFlow run dir
+
+download:
+  # Recent years only, all in a similar point-density band. Per-year mean
+  # density (pts/m^2): 2017=3.28, 2018=2.69, 2019=2.83, 2020=2.25, 2021=2.22,
+  # 2022=3.45. Dropped: 2016=4.38 (high outlier) and pre-2016 (<2.0) to keep
+  # the training set density-homogeneous. Trim to e.g. [2017,2018,2019,2022]
+  # for a tighter 2.7-3.5 band if you want even less density spread.
+  years:        [2017, 2018, 2019, 2020, 2021, 2022]
+  max_tiles:    10000          # COUNT target: stop after this many tiles
+  max_gb:       600            # safety ceiling: also stop if total exceeds this
+  min_per_grid: 20             # floor per OS 100 km grid pair (geographic spread)
+  workers:      24
+
+projection:                    # upward-perspective Gaussian depth map (Eq. 1)
+  # The paper fixes the NETWORK input at 256x256 and rho in PIXELS, but does NOT
+  # state a metres-per-pixel for the render. pixel_size only sets (a) the render
+  # resolution BEFORE the bilinear resize-to-256 the net actually sees, and
+  # (b) rho's PHYSICAL bandwidth = rho * pixel_size. At 0.5 m/px and rho=10 px that
+  # is 5 m. EA composite density is ~2.7 pts/m^2 (~0.6 m mean spacing), so 0.5 m/px
+  # slightly oversamples (empty cells are filled by the Gaussian) -- fine. If you
+  # change pixel_size, rho's physical scale changes too, so re-check rho.
+  pixel_size: 0.5              # m / pixel of the render grid (net input is always 256x256)
+  rho:        10.0             # Gaussian bandwidth in PIXELS. Paper ablated rho in [5,15]
+                               # (Table VI): rho=5 hurts generalisation, 10 is optimal on
+                               # OpenGF, no gains beyond. Physical bandwidth = rho*pixel_size = 5 m.
+  # trunc is derived from float32 epsilon in code (ProjectionConfig.TRUNC_F32_EXACT);
+  # it is not read from here, so there is no trunc key (was a dead 3.0).
+
+model:
+  base:            32          # generator width (32/64/128/256/512)
+  learn_threshold: false        # DEVIATION (paper's own future work): per-pixel
+                               # theta field instead of a hand-tuned scalar -- a
+                               # learned, terrain-adaptive tolerance that varies
+                               # within a tile and is seam-free across tiles.
+  generator_radiometry: true   # DEVIATION (necessary for coast): feed intensity +
+                               # multi-return-fraction rasters into the GENERATOR
+                               # as extra input channels (in_ch 1 -> 3), so the
+                               # bare-earth surface can depend on radiometry and
+                               # tell solid rock (single return) from vegetation
+                               # (penetrable) where geometry alone can't. The GF
+                               # decision stays the paper's hard rule; radiometry
+                               # enters ONLY here, where the generator's local+
+                               # global context already lives. Set false -> depth
+                               # only (paper-faithful, in_ch=1).
+  theta_min:       0.1         # floor: prevents degenerate zero-width theta
+  theta_max:       null        # UNBOUNDED head: theta = theta_min + softplus.
+                               # The old 0.9 was the paper's Table-VII SWEEP
+                               # grid -- an evaluation protocol (07 still
+                               # sweeps exactly 0.1-0.9) -- not a terrain
+                               # statement. The hinge self-limits against
+                               # non-ground residuals, so the per-pixel level
+                               # comes from the labels, not a ceiling
+                               # constant. A numeric value restores the old
+                               # bounded sigmoid head.
+  theta_extra_radiometry: true # feed intensity + return-count rasters
+                               # DIRECTLY to the threshold head (its built-in
+                               # extra input). Trunk features are curated by
+                               # the DEM objective and can discard surface-
+                               # type cues that do not change the surface;
+                               # theta needs exactly those (rocky single-
+                               # return cliffs => wide band, smooth grass at
+                               # the same slope => tight band). Boolean, no
+                               # constants. NOTE: changes the head input
+                               # width -- checkpoints from before this flag
+                               # need it set false to load.
+  encoder: pillar              # CHANGES #48: LEARNED projection (PillarNeXt
+                               # grid encoder: MLP + max-pool per pillar ->
+                               # pseudo image) replacing the fixed Gaussian
+                               # splat (Eq. 1). Everything downstream is
+                               # paper-identical.
+  pillar_dim: 32               # pseudo-image channels (= generator in_ch)
+  p2p_meanflow: true           # CHANGES #52: per-point MeanFlow head on
+                               # dz = z - GT(x,y) (paired, 1-D vertical);
+                               # ONE-STEP sampling (eq. 14). GF rule is
+                               # |dz_hat| < infer.theta_scalar, native.
+  mf_hidden: 128               # head width
+  point_context:   false        # column-attention on the point head: each
+                               # return cross-attends to <=K neighbours in a
+                               # lateral cylinder (unbounded z). Tokens are
+                               # rotation-invariant [d_lat/r, dz/r, inten, n];
+                               # zero-init -> exact field identity at ep 1.
+  point_context_radius_m: 10.0 # r = 2*rho (rho = 10 px = 5 m, the paper's
+                               # projection bandwidth). An EMPTY cylinder is
+                               # itself evidence (suspension), so spans wider
+                               # than r remain separable.
+  point_context_k: 32          # canonical ball-query group size:
+                               # PointNet++ / PointNeXt nsample=32
+                               # (Point Transformer line uses k=16);
+                               # industry-standard setting, not a knob
+  point_theta:     false        # per-POINT threshold: theta_i =
+                               # f(theta_field@xy, the 3 input rasters@xy,
+                               # the point's OWN intensity and return
+                               # count). The residual is in the LOSS only,
+                               # NEVER a feature (residual-as-feature
+                               # collapses theta into a self-referential
+                               # classifier; ep-1 evidence in CHANGES 42).
+                               # A raster
+                               # field cannot separate a boulder top from
+                               # a gorse sprig at the same height in the
+                               # same cell; the point's own attributes
+                               # can. Same hinge supervision, softplus
+                               # floor at theta_min, detached from the
+                               # generator AND the field. Per-point attrs
+                               # come from pts.npz (already in the cache;
+                               # old caches degrade to zeros for the two
+                               # own-attribute dims). Pre-flag checkpoints
+                               # load only with this false.
+                               # The learnable per-pixel field is bounded to the
+                               # SAME range; the theta-saturation readout in
+                               # fit_threshold / evaluate will flag if DEFRA's
+                               # sparser/rougher ground needs a wider bound.
+
+stratify:                      # 25% of each scene type for train; 5-10 val/type
+  train_frac: 0.25
+  val_min:    20
+  val_max:    40
+  balance:    false            # set true for equal count per scene type
+  sampling:   weighted_full  # train on ALL tiles, weighted so each scene is drawn
+                           # equally per epoch (recommended for many epochs).
+                           # alts: 'weighted' (25%/scene pool, equal draw),
+                           # 'natural' (25%/scene, real mix), 'balanced' (hard cap).
+train:
+  epochs:        150  # 24-48h goal at ~10.6 min/epoch (was 300; 'epochs'
+                         # are dataset-relative -- the paper's TOTAL budget of
+                         # ~5.7k steps is passed during epoch 1 here). NOTE: on a
+                         # RESUMED run the cosine scheduler keeps its original
+                         # horizon (rides in the checkpoint), so the run ends
+                         # mid-anneal at ~5.5e-5 -- harmless; best.pt selection
+                         # is the stopping rule that matters.
+  batch_size:    8             # paper (96 GB lets you raise this a lot)
+  lr:            1.0e-4        # paper, cosine -> 1e-5
+  lr_min:        1.0e-5
+  betas:         [0.5, 0.999]  # pix2pix/[49] (cited for adversarial training) uses
+                               # Adam beta1=0.5; beta1=0.9 overshoots this generator.
+  out_size:      256           # depth/DEM resolution fed to the net
+  crop_min_m:    192           # paper random crop range
+  crop_max_m:    384
+  n_points:      8192          # points/tile for the soft-GF threshold loss
+  w_gf:          1.0           # (unused: stage-2 theta loss = hinge + w_tv*tv)
+  w_tv:          0.05          # TV smoothness on the theta field
+  gf_margin:     0.0           # margin (m) for the TEMPERATURE-FREE threshold
+                               # hinge that trains theta (threshold_head.
+                               # gf_hinge_loss). Replaces the old soft-classifier
+                               # temperature tau, which was NOT a paper parameter.
+                               # The paper's GF is a hard cut |z-DEM|<theta; the
+                               # hinge optimises exactly that (push theta above
+                               # ground residuals, below non-ground), so margin=0
+                               # adds NO tunable knob and is closer to the paper
+                               # than a softened sigmoid. A small >0 margin just
+                               # adds a dead-zone. Inference always uses the hard
+                               # rule.
+                               # ~0.1 m ~= EA LiDAR vertical accuracy, so the
+                               # soft band is on the order of real z-noise.
+  theta_fit_epochs:   30       # stage-2: max epochs to fit theta on the FROZEN DEM
+  theta_fit_patience: 5        # stage-2: early-stop if val OA doesn't improve
+  # --- optimisation switches ---
+  disc_warmup_epochs: 0        # PAPER-FAITHFUL: 0 = no hard adversary warm-up.
+                               # The paper (Sec. III-B-3) applies the adaptive
+                               # lambda (Eq. 8), clamped to [0, 3.5], from early
+                               # training and lets it "decrease to 0" in later
+                               # stages -- it does NOT describe an explicit
+                               # lambda=0 hold. With 0 here, the adaptive-lambda
+                               # adversary is active from step 0 and the [0, 3.5]
+                               # clamp provides the early stabilisation, matching
+                               # the paper; the late decay to 0 is inherent in
+                               # Eq. 8 (||grad L_rec|| shrinks as reconstruction
+                               # improves). OPTIONAL DEVIATION: set this >0 to add
+                               # the VQGAN/Esser [48] discriminator warm-up
+                               # (reconstruction trains first, adversary engages
+                               # after N epochs) if early GAN training is unstable
+                               # -- well-precedented ([48] is cited for lambda),
+                               # but not in this paper's text.
+  disc_start_steps: 0          # auto-set from disc_warmup_epochs * steps_per_epoch if 0
+  faithful:        false       # true = paper-exact (fp32, no compile, no channels_last);
+                               # overrides the three speed flags below. Use to isolate
+                               # whether instability is the math (no) or the tooling (yes).
+  amp_bf16:        true
+  channels_last:   true
+  tf32:            true
+  compile:         true        # torch.compile(model)
+  num_workers:     16
+  prefetch_factor:  2   # batches prefetched PER worker (worker RAM scales with it)
+  joint_theta:     true  # train the per-pixel theta head ALONGSIDE the
+  meanflow_weight: 1.0   # CHANGES #52: MeanFlow term weight in lossG
+  init_from: /root/runs/e2e_dem_gf_pillar/best.pt   # CHANGES #54: warm-
+                         # start gen+pillar from the pillar run so the
+                         # head trains against a stable conditioner.
+                         # Comment out to train from scratch.
+                         # generator as a DETACHED probe: residuals against a
+                         # detached DEM, head fed detached features -> zero
+                         # gradient into the generator (DEM training is the
+                         # paper's, unchanged), while validation OA/mIoU use
+                         # the REAL learned threshold from epoch 1. Loss =
+                         # the stage-2 hinge + w_tv*TV, unit weight (disjoint
+                         # parameters + Adam make any weight equivalent).
+                         # false = scalar 0.5 during training + stage-2 fit.
+  adv_grad_surgery: true # conflict-projected updates (PCGrad, Yu 2020 /
+                         # Du 2018): if the adversarial gradient OPPOSES the
+                         # reconstruction gradient (negative inner product),
+                         # remove exactly the opposing component. Trigger is
+                         # a SIGN, correction is a PROJECTION -- no numbers
+                         # to tune, active every step, so training can run
+                         # indefinitely without GAN drift. The epoch line
+                         # reports the firing rate ("proj x%"). false = the
+                         # exact paper update. Cost ~ +1 backward per step.
+  resume_from:     null  # path to a checkpoint to restart from (WEIGHTS only,
+                         # fresh optimisers/epoch counter; bypasses last.pt).
+                         # Use after a collapse: point at the rescued best.pt.
+  drop_page_cache: auto # shed each tile's page-cache pages after reading
+                        # (posix_fadvise DONTNEED) once cgroup memory passes
+                        # 85% -- keeps file cache away from memory.max where
+                        # a lost reclaim race OOM-kills a worker. 'never'
+                        # restores plain caching; 'always' sheds everything.
+  mem_log_every:   1000 # print a cgroup memory line (anon vs file split)
+                        # every N steps -- anon climbing = Python-side leak;
+                        # file climbing toward the limit = page-cache reclaim
+                        # pressure from streaming the tile cache.
+  persistent_workers: false # fresh workers EVERY epoch. Long-lived workers
+                            # accumulate glibc heap fragmentation from large
+                            # per-item allocations until the container OOM
+                            # killer fires mid-run (both crashes hit in epoch
+                            # 2 after a clean epoch 1 -- across-epoch growth).
+                            # Respawn cost under fork is a few seconds/epoch.
+  loader_mp_context: fork  # Python 3.14 made 'forkserver' the Linux default:
+                           # each worker then re-imports torch in a fresh
+                           # interpreter and host RAM balloons -> OOM-killed
+                           # workers ("DataLoader worker exited unexpectedly").
+                           # 'fork' shares pages copy-on-write.
+  resume:          auto # auto: continue from <out_dir>/last.pt if present
+                        # (model+optimisers+schedulers+step, saved every epoch);
+                        # false: always start fresh
+  prefetch_factor: 4
+  ckpt_every:      10
+  progress:     true          # per-epoch tqdm bar with step rate + ETA
+  val_every:    10
+  val_first_epoch: true        # also validate after epoch 1 (surfaces any val error fast)
+  val_images:   8              # per validation, write this many inference-style DEM
+                               # panels (input | predicted | GT | error) to
+                               # <out_dir>/val_images/ep_XXXX/ ; 0 disables
+  diag:         false         # first-non-finite tracer (set true only to debug NaNs; forces eager)
+  diag_force_eager: true      # while diagnosing, run eager (compile off) for clean line numbers
+
+infer:
+  tile_m:       256            # overlapping inference patches (paper)
+  overlap_m:    30             # paper merge overlap
+  theta_scalar: 0.5            # used only if learn_threshold == false
+  cover_dilate_m: 5.0          # no-data void masking radius (m). Pixels farther
+                               # than this from any return are excluded from RMSE
+                               # (and, in training, from the reconstruction loss),
+                               # because the TIN GT there is pure interpolation
+                               # across a gap with no measured ground -- common on
+                               # EA tiles over WATER (no lidar return). Gaps SMALLER
+                               # than this stay valid (sparse sampling, not a void).
+                               # The paper's OpenGF data has no such voids, so this
+                               # is an EA-data correctness fix; set 0 to score every
+                               # pixel like the paper's RMSE definition.
+
+scene_model:                   # learned terrain-scene classifier (Qin et al.)
+  opengf_drive_url: https://drive.google.com/drive/folders/1u9OQ_tpBEfqD50UT0HXWqStmx3GKiGxg
+  opengf_dir:   /root/opengf     # gdown puts Metropolis/SmallCity/Village/Mountain here
+  label_source: prime_folders    # the sub-folder name IS the label (4 prime classes)
+  num_classes:  4
+  ground_class: 2                # OpenGF ground = ASPRS class 2
+  ckpt:         /root/runs/scene/scene_best.pt
+  cache:        /root/opengf/repr_cache
+  size:         128
+  n_views:      3
+
+preprocess:
+  workers:   12        # CPU worker processes (parallelise laspy + GT-DEM + features)
+  gpu_chunk: 24000     # points/chunk for the GPU projection. Peak VRAM ~ workers x
+                       # (chunk x ~0.1 MB) + ~1 GB/worker context. The pool frees its
+                       # cache each step, so it now coexists with training on one GPU;
+                       # lower this (or workers) if you still hit CUDA OOM.
+  scene:     none
+  ground_classes: "2,9"   # ASPRS ground classes (2=ground, 9=water) -> both ground      # 'none' SKIPS the heuristic per-tile features (faster); step 04
+                       # (the learned classifier) writes the real scene labels. Use
+                       # 'heuristic' only if you will NOT run steps 03/04.
+
+scene_apply:
+  batch_size: 32      # tiles per forward pass during 04 (apply)
+  workers:    16      # CPU workers building tile representations

@@ -1,0 +1,18 @@
+# Core
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+pyyaml>=6.0
+tqdm>=4.65
+# Point-cloud IO (COPC/LAZ)
+laspy[lazrs]>=2.5
+# Cloud download (anonymous S3)
+boto3>=1.28
+# Deep learning — install the CUDA build matching your driver, e.g. for the
+# RTX PRO 6000 (Blackwell, CUDA 13.x) use the appropriate PyTorch wheel:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+# (or the cu12x/cu13x build current at install time)
+torch>=2.4
+
+# OpenGF Google-Drive download
+gdown>=5.1

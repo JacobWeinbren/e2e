@@ -1,0 +1,116 @@
+# CHANGES #64: EA-DTM-as-GT, de-pillared (paper projection encoder),
+# classifier KEPT. GT bare-earth comes from EA's published Composite/
+# NLP DTM (12_prep --gt-dtm-dir) rather than a TIN over EA class-2.
+paths:
+  raw_dir: /root/uk_raw
+  prep_root: /root/uk_prep_pairs_eadtm
+  manifest: /root/uk_prep_pairs_eadtm/manifest.csv
+  split_json: /root/uk_prep_pairs_eadtm/split.json
+  out_dir: /root/runs/e2e_dem_gf_eadtm
+download:
+  years:
+  - 2017
+  - 2018
+  - 2019
+  - 2020
+  - 2021
+  - 2022
+  max_tiles: 10000
+  max_gb: 600
+  min_per_grid: 20
+  workers: 24
+projection:
+  pixel_size: 0.5
+  rho: 10.0
+model:
+  base: 32
+  learn_threshold: true
+  generator_radiometry: true
+  theta_min: 0.1
+  theta_max: null
+  theta_extra_radiometry: true
+  point_context: true
+  point_context_radius_m: 10.0
+  point_context_k: 32
+  point_theta: true
+  encoder: projection
+  gf_classifier: true
+  gf_temporal: true
+stratify:
+  train_frac: 1.0
+  val_min: 20
+  val_max: 40
+  balance: false
+  sampling: natural
+train:
+  epochs: 300
+  batch_size: 8
+  lr: 0.0001
+  lr_min: 1.0e-05
+  betas:
+  - 0.5
+  - 0.999
+  out_size: 256
+  crop_min_m: 192
+  crop_max_m: 384
+  n_points: 8192
+  w_gf: 1.0
+  w_tv: 0.05
+  gf_margin: 0.0
+  theta_fit_epochs: 30
+  theta_fit_patience: 5
+  disc_warmup_epochs: 0
+  disc_start_steps: 0
+  faithful: false
+  amp_bf16: true
+  channels_last: true
+  tf32: true
+  compile: true
+  num_workers: 12
+  val_workers: 0
+  prefetch_factor: 4
+  joint_theta: true
+  gf_weight: 1.0
+  gf_ground_below: 0.1      # |z - EA_DTM| <= 0.1 m -> confident ground (target 1)
+  gf_soft_scale: 0.7        # above 0.1 m the ground target decays smoothly
+                            # exp(-(excess/0.7)^2): NO hard upper cutoff. The
+                            # per-point head (inputs + neighbours) decides the
+                            # boundary; the decay tail is the non-ground pressure
+  init_from: null
+  adv_grad_surgery: true
+  resume_from: null
+  drop_page_cache: auto
+  mem_log_every: 1000
+  persistent_workers: true
+  loader_mp_context: forkserver
+  resume: auto
+  ckpt_every: 10
+  progress: true
+  val_every: 1
+  val_first_epoch: true
+  val_images: 8
+  diag: false
+  diag_force_eager: true
+infer:
+  tile_m: 256
+  overlap_m: 30
+  theta_scalar: 0.5
+  cover_dilate_m: 5.0
+scene_model:
+  opengf_drive_url: https://drive.google.com/drive/folders/1u9OQ_tpBEfqD50UT0HXWqStmx3GKiGxg
+  opengf_dir: /root/opengf
+  label_source: prime_folders
+  num_classes: 4
+  ground_class: 2
+  ckpt: /root/runs/scene/scene_best.pt
+  cache: /root/opengf/repr_cache
+  size: 128
+  n_views: 3
+preprocess:
+  workers: 12
+  gpu_chunk: 24000
+  scene: none
+  ground_classes: 2,9
+scene_apply:
+  batch_size: 32
+  workers: 16

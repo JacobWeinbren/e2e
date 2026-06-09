@@ -1,0 +1,10 @@
+[project]
+name = "e2e_dem_gf"
+version = "0.1.0"
+description = "End-to-end DEM generation & ground filtering from ALS point clouds (Xu et al. 2026 + learnable threshold field)"
+requires-python = ">=3.10"
+[tool.setuptools.packages.find]
+include = ["e2e_dem_gf*"]
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
